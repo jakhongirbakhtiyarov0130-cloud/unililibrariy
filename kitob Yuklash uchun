@@ -1,0 +1,195 @@
+/**
+ * ====================================================================
+ * GOOGLE DRIVE DAN IMPORT QILISH UTILITY FUNKSIYASI (v3.0 - Kirill va Muallifsiz fayllar)
+ * ====================================================================
+ * * Papkadagi fayllarni o'qib, Sheetga qo'shadi.
+ * * Kirill nomlarni avtomatik lotinchaga o'giradi.
+ * * Agar fayl nomi "Muallif. Kitob" formatida bo'lmasa, uni "Noma'lum" muallif bilan kiritadi.
+ *
+ * ISHLATISH UCHUN:
+ * 1. Pastdagi `DRIVE_FOLDER_ID` o'zgaruvchisiga papka ID'sini qo'ying.
+ * 2. Apps Script menyusidan shu funksiyani tanlab "Run" tugmasini bosing.
+ */
+function _IMPORT_BOOKS_FROM_DRIVE() {
+  
+  // 1. SHU YERNI O'ZGARTIRING:
+  var DRIVE_FOLDER_ID = " "; // Sizning papka ID'ngiz
+  var SEPARATOR = ". "; // <<< Muallif va nom orasidagi ajratuvchi
+
+  if (DRIVE_FOLDER_ID === "SIZNING_PAPKA_ID_RAQAMINGIZ") {
+    Logger.log("XATO: Iltimos, _IMPORT_BOOKS_FROM_DRIVE funksiyasi ichidagi DRIVE_FOLDER_ID o'zgaruvchisiga papkangiz ID sini qo'ying.");
+    return;
+  }
+
+  var folder, files;
+  var newBooksAdded = 0;
+  var skippedDuplicates = 0;
+  var errorFiles = [];
+
+  try {
+    folder = DriveApp.getFolderById(DRIVE_FOLDER_ID);
+    files = folder.getFiles();
+    Logger.log("Papkadan (`" + folder.getName() + "`) fayllar o'qilmoqda...");
+  } catch (e) {
+    Logger.log("XATO: Papkani topishda muammo. ID xato kiritilgan bo'lishi mumkin: " + e);
+    return;
+  }
+
+  // 2. Mavjud kitoblarni o'qib olamiz (duplikat bo'lmasligi uchun)
+  var existingBooks = _loadExistingBookSet();
+  Logger.log("Bazadagi mavjud unikal kitoblar soni: " + existingBooks.size);
+  
+  var rowsToAppend = []; // Yangi kitoblarni bu yerga yig'amiz
+
+  while (files.hasNext()) {
+    var file = files.next();
+    var fileName = file.getName();
+    
+    // Faqat PDF fayllarni tekshirish
+    if (file.getMimeType() !== MimeType.PDF && !fileName.toLowerCase().endsWith(".pdf")) {
+        Logger.log("PDF bo'lmagan fayl o'tkazib yuborildi: " + fileName);
+        continue;
+    }
+
+    // Fayl nomidan kengaytmani olib tashlash (.pdf)
+    var baseName = fileName.substring(0, fileName.lastIndexOf('.'));
+    if (!baseName) baseName = fileName;
+    
+    // =================================================================
+    // <<< MODIFIKATSIYA BOSHLANISHI (Kirill va Muallifsiz fayllar) >>>
+    // =================================================================
+    
+    var splitIndex = baseName.indexOf(SEPARATOR);
+    var author, title;
+    
+    if (splitIndex === -1) {
+      // AJRATGICH TOPILMADI: Fayl nomini to'liq kitob nomi sifatida olamiz
+      Logger.log("INFO: Ajratuvchi ('" + SEPARATOR + "') topilmadi. Fayl nomi to'liq 'Nom' sifatida olinadi. Fayl: " + fileName);
+      author = "Noma'lum"; // Muallifni "Noma'lum" deb belgilaymiz
+      title = baseName.trim();  // To'liq fayl nomini (kengaytmasiz) kitob nomi qilamiz
+    
+    } else {
+      // STANDARD FORMAT: Muallif va Nomni ajratib olamiz
+      author = baseName.substring(0, splitIndex).trim();
+      title = baseName.substring(splitIndex + SEPARATOR.length).trim(); 
+    }
+    
+    if (!title) { // Nom baribir bo'sh bo'lmasligi kerak
+       Logger.log("XATO FORMAT: Kitob nomi bo'sh qoldi. Fayl: " + fileName);
+       errorFiles.push(fileName + " (Nom bo'sh)");
+       continue;
+    }
+
+    // 2. Kirilldan lotinga o'girish (Transliteratsiya)
+    var latinTitle = _transliterateCyrillicToLatin(title);
+    var latinAuthor = _transliterateCyrillicToLatin(author);
+        
+    // =================================================================
+    // <<< MODIFIKATSIYA YAKUNI >>>
+    // =================================================================
+    
+    // 3. Duplikatni tekshirish (lotincha variant bo'yicha)
+    var uniqueKey = latinTitle.toLowerCase() + "||" + latinAuthor.toLowerCase();
+    if (existingBooks.has(uniqueKey)) {
+      Logger.log("Duplikat o'tkazib yuborildi: " + fileName + " (Lotinchasi: " + latinTitle + ")");
+      skippedDuplicates++;
+      continue;
+    }
+    
+    // 4. Ma'lumotlarni tayyorlash
+    var url = file.getUrl();
+    var size = file.getSize();
+    var genre = "Noma'lum"; // Janrni keyin qo'lda to'g'irlaysiz
+    var downloads = 0;
+    
+    // Kitob Nomi (A), Muallif (B), Janr (C), URL (D), Yuklashlar (E), Hajmi (F)
+    // Varaqqa lotincha variantni yozamiz
+    rowsToAppend.push([latinTitle, latinAuthor, genre, url, downloads, size]);
+    
+    // Duplikatlar ro'yxatiga qo'shib qo'yamiz
+    existingBooks.add(uniqueKey);
+    newBooksAdded++;
+  }
+
+  // 5. Barcha yangi kitoblarni birdaniga Sheetga qo'shish
+  if (rowsToAppend.length > 0) {
+    mainSheet.getRange(mainSheet.getLastRow() + 1, 1, rowsToAppend.length, 6).setValues(rowsToAppend);
+    Logger.log("Muvaffaqiyatli qo'shilgan yangi kitoblar soni: " + newBooksAdded);
+  }
+
+  // Xulosa
+  Logger.log("--- IMPORT YAKUNLANDI ---");
+  Logger.log("✅ Yangi qo'shilganlar: " + newBooksAdded);
+  Logger.log("ℹ️ Duplikat (o'tkazib yuborilganlar): " + skippedDuplicates);
+  Logger.log("❌ Xato formatdagi fayllar: " + errorFiles.length);
+  if (errorFiles.length > 0) {
+    Logger.log("Xato fayllar ro'yxati: \n" + errorFiles.join("\n"));
+  }
+}
+
+/**
+ * Duplikatlarni tekshirish uchun yordamchi funksiya.
+ * Barcha mavjud kitoblarni Set() ga yuklaydi.
+ */
+function _loadExistingBookSet() {
+  var bookSet = new Set();
+  try {
+    var lastRow = mainSheet.getLastRow();
+    if (lastRow < 2) {
+      return bookSet; // Varaq bo'sh
+    }
+    var data = mainSheet.getRange(2, 1, lastRow - 1, 2).getValues(); // A (Nomi) va B (Muallif) ustunlari
+    
+    for (var i = 0; i < data.length; i++) {
+      var title = data[i][0] ? String(data[i][0]).toLowerCase() : "";
+      var author = data[i][1] ? String(data[i][1]).toLowerCase() : "";
+      if (title && author) {
+        bookSet.add(title + "||" + author);
+      }
+    }
+  } catch (e) {
+    Logger.log("Mavjud kitoblarni o'qishda xatolik: " + e);
+  }
+  return bookSet;
+}
+
+// ==================================================================
+// YANGI YORDAMCHI FUNKSIYA (BUNI HAM KO'CHIRING)
+// ==================================================================
+
+/**
+ * YORDAMCHI FUNKSIYA: Kirill yozuvini lotinchaga o'giradi (transliteratsiya)
+ * O'zbek kirill alifbosiga moslashtirilgan.
+ */
+function _transliterateCyrillicToLatin(text) {
+  if (!text) return "";
+  
+  text = String(text); // Har ehtimolga qarshi stringga o'tkazamiz
+
+  var cyrillic = [
+    'а', 'б', 'в', 'г', 'д', 'е', 'ё', 'ж', 'з', 'и', 'й', 'к', 'л', 'м', 'н', 'о', 'п',
+    'р', 'с', 'т', 'у', 'ф', 'х', 'ц', 'ч', 'ш', 'щ', 'ъ', 'ы', 'ь', 'э', 'ю', 'я',
+    'А', 'Б', 'В', 'Г', 'Д', 'Е', 'Ё', 'Ж', 'З', 'И', 'Й', 'К', 'Л', 'М', 'Н', 'О', 'П',
+    'Р', 'С', 'Т', 'У', 'Ф', 'Х', 'Ц', 'Ч', 'Ш', 'Щ', 'Ъ', 'Ы', 'Ь', 'Э', 'Ю', 'Я',
+    'ў', 'Ў', 'қ', 'Қ', 'ғ', 'Ғ', 'ҳ', 'Ҳ'
+  ];
+  
+  var latin = [
+    'a', 'b', 'v', 'g', 'd', 'e', 'yo', 'j', 'z', 'i', 'y', 'k', 'l', 'm', 'n', 'o', 'p',
+    'r', 's', 't', 'u', 'f', 'x', 'ts', 'ch', 'sh', 'shch', "'", 'i', '', 'e', 'yu', 'ya',
+    'A', 'B', 'V', 'G', 'D', 'E', 'Yo', 'J', 'Z', 'I', 'Y', 'K', 'L', 'M', 'N', 'O', 'P',
+    'R', 'S', 'T', 'U', 'F', 'X', 'Ts', 'Ch', 'Sh', 'Shch', "'", 'I', '', 'E', 'Yu', 'Ya',
+    "o'", "O'", 'q', 'Q', "g'", "G'", 'h', 'H'
+  ];
+
+  // Optimalroq almashtirish uchun Map (obyekt) yaratamiz
+  var map = {};
+  for(var i = 0; i < cyrillic.length; i++){
+    map[cyrillic[i]] = latin[i];
+  }
+
+  // Harflarni birma-bir almashtiramiz
+  return text.split('').map(function(char) {
+    return map[char] || char; // Agar belgi map'da bo'lsa lotinchasini, bo'lmasa o'zini qaytaramiz
+  }).join('');
+}
